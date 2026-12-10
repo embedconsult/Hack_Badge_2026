@@ -457,9 +457,15 @@ bool snk_resolve(const char *host, uint32_t *ip)
 
 enum { RS_IDLE, RS_CONNECT, RS_SEND, RS_READ, RS_DONE };
 
+static void log_socket_error(const snk_req_t *r, const char *op, int err)
+{
+    printf("snakes: %s %s:%d%s %s failed (errno %d: %s)\n",
+           r->method, r->host, r->port, r->path, op, err, strerror(err));
+}
+
 static void finish(snk_req_t *r, int err, int64_t t0)
 {
-    if (r->fd >= 0) close(r->fd);
+    if (r->fd >= 0 && close(r->fd) < 0) log_socket_error(r, "close()", errno);
     r->fd = -1;
     r->err = err;
     r->ms = (int)(snk_now_ms() - t0);
@@ -542,7 +548,11 @@ void snk_http_batch(snk_req_t **rs, int n, int timeout_ms)
         if (r->body) memcpy(r->req + hn, r->body, r->blen), hn += r->blen;
         r->len = hn; // request length while sending
         int fd = socket(AF_INET, SOCK_STREAM, 0);
-        if (fd < 0) { finish(r, SNK_E_IO, t0); continue; }
+        if (fd < 0) {
+            log_socket_error(r, "socket()", errno);
+            finish(r, SNK_E_IO, t0);
+            continue;
+        }
         r->fd = fd;
         fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
         int one = 1;
@@ -550,7 +560,10 @@ void snk_http_batch(snk_req_t **rs, int n, int timeout_ms)
         struct sockaddr_in sa = {.sin_family = AF_INET, .sin_port = htons(r->port)};
         sa.sin_addr.s_addr = r->ip;
         if (connect(fd, (struct sockaddr *)&sa, sizeof sa) == 0) r->state = RS_SEND;
-        else if (errno != EINPROGRESS) finish(r, SNK_E_CONNECT, t0);
+        else if (errno != EINPROGRESS) {
+            log_socket_error(r, "connect()", errno);
+            finish(r, SNK_E_CONNECT, t0);
+        }
     }
     for (;;) {
         fd_set rd, wr;
@@ -578,13 +591,22 @@ void snk_http_batch(snk_req_t **rs, int n, int timeout_ms)
             if (r->state == RS_CONNECT && FD_ISSET(r->fd, &wr)) {
                 int e = 0;
                 socklen_t el = sizeof e;
-                getsockopt(r->fd, SOL_SOCKET, SO_ERROR, &e, &el);
-                if (e) { finish(r, SNK_E_CONNECT, t0); continue; }
+                if (getsockopt(r->fd, SOL_SOCKET, SO_ERROR, &e, &el) < 0)
+                    log_socket_error(r, "getsockopt(SO_ERROR)", errno);
+                if (e) {
+                    log_socket_error(r, "connect() via SO_ERROR", e);
+                    finish(r, SNK_E_CONNECT, t0);
+                    continue;
+                }
                 r->state = RS_SEND;
             }
             if (r->state == RS_SEND && FD_ISSET(r->fd, &wr)) {
                 int w = send(r->fd, r->req + r->off, r->len - r->off, 0);
-                if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK) { finish(r, SNK_E_IO, t0); continue; }
+                if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+                    log_socket_error(r, "send()", errno);
+                    finish(r, SNK_E_IO, t0);
+                    continue;
+                }
                 if (w > 0) r->off += w;
                 if (r->off >= r->len) r->state = RS_READ, r->len = 0;
                 continue;
@@ -593,7 +615,10 @@ void snk_http_batch(snk_req_t **rs, int n, int timeout_ms)
                 int room = SNK_RESP_MAX - 1 - r->len;
                 if (room <= 0) { finish(r, SNK_E_TOOBIG, t0); continue; }
                 int got = recv(r->fd, r->raw + r->len, room, 0);
-                if (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+                if (got < 0) {
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
+                    log_socket_error(r, "recv()", errno);
+                }
                 bool eof = got <= 0;
                 if (got > 0) r->len += got;
                 r->raw[r->len] = 0;
