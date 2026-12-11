@@ -20,6 +20,7 @@
 
 #ifdef ESP_PLATFORM
 #include "esp_timer.h"
+#include "lwip/opt.h"
 int64_t snk_now_ms(void) { return esp_timer_get_time() / 1000; }
 #else
 #include <time.h>
@@ -162,6 +163,19 @@ int snk_cmd_league(const char *args, int *games)
 
 // ---- league -----------------------------------------------------------------------
 
+static void log_open_sockets(void)
+{
+#ifdef ESP_PLATFORM
+    int saved_errno = errno;
+    int open = 0;
+    for (int fd = LWIP_SOCKET_OFFSET; fd < LWIP_SOCKET_OFFSET + CONFIG_LWIP_MAX_SOCKETS; fd++) {
+        if (fcntl(fd, F_GETFL, 0) >= 0 || errno != EBADF) open++;
+    }
+    printf("snakes: sockets open %d of %d\n", open, CONFIG_LWIP_MAX_SOCKETS);
+    errno = saved_errno;
+#endif
+}
+
 void snk_league_reset(snk_league_t *L)
 {
     memset(L, 0, sizeof *L);
@@ -226,6 +240,7 @@ void snk_league_game(snk_league_t *L, int n, const char *const *name, const int 
         if (top) e->wins++;
     }
     L->games++;
+    log_open_sockets();
 }
 
 int snk_league_order(const snk_league_t *L, int *order)
@@ -550,6 +565,7 @@ void snk_http_batch(snk_req_t **rs, int n, int timeout_ms)
         int fd = socket(AF_INET, SOCK_STREAM, 0);
         if (fd < 0) {
             log_socket_error(r, "socket()", errno);
+            log_open_sockets();
             finish(r, SNK_E_IO, t0);
             continue;
         }
