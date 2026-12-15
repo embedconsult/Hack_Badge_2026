@@ -21,6 +21,10 @@
 #ifdef ESP_PLATFORM
 #include "esp_timer.h"
 #include "lwip/opt.h"
+#include "lwip/api.h"
+#include "lwip/tcp.h"
+#include "lwip/priv/sockets_priv.h"
+struct lwip_sock *lwip_socket_dbg_get_socket(int fd);
 int64_t snk_now_ms(void) { return esp_timer_get_time() / 1000; }
 #else
 #include <time.h>
@@ -172,6 +176,22 @@ static void log_open_sockets(void)
         if (fcntl(fd, F_GETFL, 0) >= 0 || errno != EBADF) open++;
     }
     printf("snakes: sockets open %d of %d\n", open, CONFIG_LWIP_MAX_SOCKETS);
+    // Diagnostic: lwIP's own view of each slot, read without the lock.
+    for (int fd = LWIP_SOCKET_OFFSET; fd < LWIP_SOCKET_OFFSET + CONFIG_LWIP_MAX_SOCKETS; fd++) {
+        struct lwip_sock *k = lwip_socket_dbg_get_socket(fd);
+        if (!k) continue;
+        struct netconn *c = k->conn;
+        int used = -1, pending = -1;
+#if LWIP_NETCONN_FULLDUPLEX
+        used = k->fd_used, pending = k->fd_free_pending;
+#endif
+        int tcp = c && NETCONNTYPE_GROUP(netconn_type(c)) == NETCONN_TCP;
+        int pcb = tcp && c->pcb.tcp ? (int)c->pcb.tcp->state : -1;
+        if (!c && used <= 0) continue;
+        printf("snakes:   fd %d conn %p type %d state %d pcb %d used %d pending %d waiting %d ev %d/%d/%d\n",
+               fd, (void *)c, c ? (int)netconn_type(c) : -1, c ? (int)c->state : -1, pcb, used, pending,
+               (int)k->select_waiting, (int)k->rcvevent, (int)k->sendevent, (int)k->errevent);
+    }
     errno = saved_errno;
 #endif
 }
@@ -480,7 +500,11 @@ static void log_socket_error(const snk_req_t *r, const char *op, int err)
 
 static void finish(snk_req_t *r, int err, int64_t t0)
 {
-    if (r->fd >= 0 && close(r->fd) < 0) log_socket_error(r, "close()", errno);
+    if (r->fd >= 0) {
+        int fd = r->fd, rc = close(fd);
+        if (rc < 0) log_socket_error(r, "close()", errno);
+        if (err == SNK_E_TIMEOUT) printf("snakes: %s timed out: close(fd %d) = %d\n", r->host, fd, rc);
+    }
     r->fd = -1;
     r->err = err;
     r->ms = (int)(snk_now_ms() - t0);
