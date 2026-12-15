@@ -1,0 +1,37 @@
+name: diag-prerelease
+on:
+  push:
+    branches: [snakes-socket-leak]
+permissions:
+  contents: write
+  actions: read
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+      R: ${{ github.repository }}
+    steps:
+      - name: Wait for this commit's firmware build, then publish it as a prerelease
+        run: |
+          set -eu
+          ID=""
+          for i in $(seq 1 30); do
+            ID=$(gh run list -R "$R" -w firmware -c "$GITHUB_SHA" --json databaseId -q '.[0].databaseId')
+            [ -n "$ID" ] && break
+            sleep 20
+          done
+          [ -n "$ID" ]
+          echo "firmware run $ID"
+          gh run watch "$ID" -R "$R" --exit-status --interval 30
+          NAME=$(gh api "repos/$R/actions/runs/$ID/artifacts" -q '.artifacts[].name' | grep -E '^badge-firmware-[0-9]+$')
+          gh run download "$ID" -R "$R" -n "$NAME" -D dl
+          ls -l dl
+          [ "$(head -c1 dl/crystal_blink.bin | od -An -tx1 | tr -d ' ')" = e9 ]
+          [ "$(wc -c < dl/crystal_blink.bin)" -le $((0x300000)) ]
+          SUM=$(sha256sum dl/crystal_blink.bin | cut -d' ' -f1)
+          echo "crystal_blink.bin sha256 $SUM"
+          cat dl/badge-version.txt
+          if gh release view diag-snakes-socket-leak -R "$R" >/dev/null 2>&1; then gh release delete diag-snakes-socket-leak -R "$R" --cleanup-tag -y; fi
+          gh release create diag-snakes-socket-leak -R "$R" --target "$GITHUB_SHA" --prerelease --latest=false --title "Diagnostic: snakes socket loss, $NAME (not for OTA)" --notes "Supercon badge diagnostic $NAME from PR #2 (firmware run $ID, commit $GITHUB_SHA). Not for OTA. crystal_blink.bin SHA-256 $SUM" dl/crystal_blink.bin dl/badge-version.txt

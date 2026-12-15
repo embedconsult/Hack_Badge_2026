@@ -20,6 +20,11 @@
 
 #ifdef ESP_PLATFORM
 #include "esp_timer.h"
+#include "lwip/opt.h"
+#include "lwip/api.h"
+#include "lwip/tcp.h"
+#include "lwip/priv/sockets_priv.h"
+struct lwip_sock *lwip_socket_dbg_get_socket(int fd);
 int64_t snk_now_ms(void) { return esp_timer_get_time() / 1000; }
 #else
 #include <time.h>
@@ -162,6 +167,35 @@ int snk_cmd_league(const char *args, int *games)
 
 // ---- league -----------------------------------------------------------------------
 
+static void log_open_sockets(void)
+{
+#ifdef ESP_PLATFORM
+    int saved_errno = errno;
+    int open = 0;
+    for (int fd = LWIP_SOCKET_OFFSET; fd < LWIP_SOCKET_OFFSET + CONFIG_LWIP_MAX_SOCKETS; fd++) {
+        if (fcntl(fd, F_GETFL, 0) >= 0 || errno != EBADF) open++;
+    }
+    printf("snakes: sockets open %d of %d\n", open, CONFIG_LWIP_MAX_SOCKETS);
+    // Diagnostic: lwIP's own view of each slot, read without the lock.
+    for (int fd = LWIP_SOCKET_OFFSET; fd < LWIP_SOCKET_OFFSET + CONFIG_LWIP_MAX_SOCKETS; fd++) {
+        struct lwip_sock *k = lwip_socket_dbg_get_socket(fd);
+        if (!k) continue;
+        struct netconn *c = k->conn;
+        int used = -1, pending = -1;
+#if LWIP_NETCONN_FULLDUPLEX
+        used = k->fd_used, pending = k->fd_free_pending;
+#endif
+        int tcp = c && NETCONNTYPE_GROUP(netconn_type(c)) == NETCONN_TCP;
+        int pcb = tcp && c->pcb.tcp ? (int)c->pcb.tcp->state : -1;
+        if (!c && used <= 0) continue;
+        printf("snakes:   fd %d conn %p type %d state %d pcb %d used %d pending %d waiting %d ev %d/%d/%d\n",
+               fd, (void *)c, c ? (int)netconn_type(c) : -1, c ? (int)c->state : -1, pcb, used, pending,
+               (int)k->select_waiting, (int)k->rcvevent, (int)k->sendevent, (int)k->errevent);
+    }
+    errno = saved_errno;
+#endif
+}
+
 void snk_league_reset(snk_league_t *L)
 {
     memset(L, 0, sizeof *L);
@@ -226,6 +260,7 @@ void snk_league_game(snk_league_t *L, int n, const char *const *name, const int 
         if (top) e->wins++;
     }
     L->games++;
+    log_open_sockets();
 }
 
 int snk_league_order(const snk_league_t *L, int *order)
@@ -457,9 +492,19 @@ bool snk_resolve(const char *host, uint32_t *ip)
 
 enum { RS_IDLE, RS_CONNECT, RS_SEND, RS_READ, RS_DONE };
 
+static void log_socket_error(const snk_req_t *r, const char *op, int err)
+{
+    printf("snakes: %s %s:%d%s %s failed (errno %d: %s)\n",
+           r->method, r->host, r->port, r->path, op, err, strerror(err));
+}
+
 static void finish(snk_req_t *r, int err, int64_t t0)
 {
-    if (r->fd >= 0) close(r->fd);
+    if (r->fd >= 0) {
+        int fd = r->fd, rc = close(fd);
+        if (rc < 0) log_socket_error(r, "close()", errno);
+        if (err == SNK_E_TIMEOUT) printf("snakes: %s timed out: close(fd %d) = %d\n", r->host, fd, rc);
+    }
     r->fd = -1;
     r->err = err;
     r->ms = (int)(snk_now_ms() - t0);
@@ -542,7 +587,12 @@ void snk_http_batch(snk_req_t **rs, int n, int timeout_ms)
         if (r->body) memcpy(r->req + hn, r->body, r->blen), hn += r->blen;
         r->len = hn; // request length while sending
         int fd = socket(AF_INET, SOCK_STREAM, 0);
-        if (fd < 0) { finish(r, SNK_E_IO, t0); continue; }
+        if (fd < 0) {
+            log_socket_error(r, "socket()", errno);
+            log_open_sockets();
+            finish(r, SNK_E_IO, t0);
+            continue;
+        }
         r->fd = fd;
         fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
         int one = 1;
@@ -550,7 +600,10 @@ void snk_http_batch(snk_req_t **rs, int n, int timeout_ms)
         struct sockaddr_in sa = {.sin_family = AF_INET, .sin_port = htons(r->port)};
         sa.sin_addr.s_addr = r->ip;
         if (connect(fd, (struct sockaddr *)&sa, sizeof sa) == 0) r->state = RS_SEND;
-        else if (errno != EINPROGRESS) finish(r, SNK_E_CONNECT, t0);
+        else if (errno != EINPROGRESS) {
+            log_socket_error(r, "connect()", errno);
+            finish(r, SNK_E_CONNECT, t0);
+        }
     }
     for (;;) {
         fd_set rd, wr;
@@ -578,13 +631,22 @@ void snk_http_batch(snk_req_t **rs, int n, int timeout_ms)
             if (r->state == RS_CONNECT && FD_ISSET(r->fd, &wr)) {
                 int e = 0;
                 socklen_t el = sizeof e;
-                getsockopt(r->fd, SOL_SOCKET, SO_ERROR, &e, &el);
-                if (e) { finish(r, SNK_E_CONNECT, t0); continue; }
+                if (getsockopt(r->fd, SOL_SOCKET, SO_ERROR, &e, &el) < 0)
+                    log_socket_error(r, "getsockopt(SO_ERROR)", errno);
+                if (e) {
+                    log_socket_error(r, "connect() via SO_ERROR", e);
+                    finish(r, SNK_E_CONNECT, t0);
+                    continue;
+                }
                 r->state = RS_SEND;
             }
             if (r->state == RS_SEND && FD_ISSET(r->fd, &wr)) {
                 int w = send(r->fd, r->req + r->off, r->len - r->off, 0);
-                if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK) { finish(r, SNK_E_IO, t0); continue; }
+                if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+                    log_socket_error(r, "send()", errno);
+                    finish(r, SNK_E_IO, t0);
+                    continue;
+                }
                 if (w > 0) r->off += w;
                 if (r->off >= r->len) r->state = RS_READ, r->len = 0;
                 continue;
@@ -593,7 +655,10 @@ void snk_http_batch(snk_req_t **rs, int n, int timeout_ms)
                 int room = SNK_RESP_MAX - 1 - r->len;
                 if (room <= 0) { finish(r, SNK_E_TOOBIG, t0); continue; }
                 int got = recv(r->fd, r->raw + r->len, room, 0);
-                if (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+                if (got < 0) {
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
+                    log_socket_error(r, "recv()", errno);
+                }
                 bool eof = got <= 0;
                 if (got > 0) r->len += got;
                 r->raw[r->len] = 0;
@@ -629,14 +694,19 @@ bool snk_session_alloc(snk_session_t *s, void *(*alloc)(int))
     if (!s->body) s->body = alloc(SNK_REQ_MAX * SNK_BOTS);
     if (!s->req) {
         s->req = alloc(sizeof(snk_req_t) * SNK_BOTS);
-        if (s->req) memset(s->req, 0, sizeof(snk_req_t) * SNK_BOTS);
+        if (s->req) {
+            memset(s->req, 0, sizeof(snk_req_t) * SNK_BOTS);
+            for (int i = 0; i < SNK_BOTS; i++) s->req[i].fd = -1;
+        }
     }
     if (!s->json || !s->body || !s->req) return false;
     for (int i = 0; i < SNK_BOTS; i++) {
         if (!s->req[i].req) s->req[i].req = alloc(SNK_REQ_MAX + 512);
         if (!s->req[i].req) return false;
         s->req[i].reqcap = SNK_REQ_MAX + 512;
-        s->req[i].fd = -1;
+        // Not fd = -1 here: init() calls this before each game, while the
+        // worker's /end request may still own req[i].fd. Clearing it made
+        // snk_http_batch return without closing that socket (Dec 15, build 219).
     }
     return true;
 }
