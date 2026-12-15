@@ -1,0 +1,24 @@
+name: diag-prerelease
+on:
+  push:
+    branches: [snakes-socket-leak]
+permissions:
+  contents: write
+  actions: read
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Publish build 216 as a prerelease
+        run: |
+          set -eu
+          gh run download 49452636547 -R "$GITHUB_REPOSITORY" -n badge-firmware-216 -D dl
+          ls -l dl
+          [ "$(head -c1 dl/crystal_blink.bin | od -An -tx1 | tr -d ' ')" = e9 ]
+          [ "$(wc -c < dl/crystal_blink.bin)" -le $((0x300000)) ]
+          SUM=$(sha256sum dl/crystal_blink.bin | cut -d' ' -f1)
+          echo "crystal_blink.bin sha256 $SUM"
+          cat dl/badge-version.txt
+          gh release create diag-snakes-socket-leak-1 -R "$GITHUB_REPOSITORY" --target c3073beb3a0103eaa8020b9c339b64b76610dc77 --prerelease --latest=false --title "Diagnostic: snakes socket loss (not for OTA)" --notes "Supercon badge diagnostic build 216 from PR #2 (firmware run 49452636547). Not for OTA. crystal_blink.bin SHA-256 $SUM" dl/crystal_blink.bin dl/badge-version.txt
