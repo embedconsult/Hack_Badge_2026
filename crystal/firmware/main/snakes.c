@@ -694,14 +694,19 @@ bool snk_session_alloc(snk_session_t *s, void *(*alloc)(int))
     if (!s->body) s->body = alloc(SNK_REQ_MAX * SNK_BOTS);
     if (!s->req) {
         s->req = alloc(sizeof(snk_req_t) * SNK_BOTS);
-        if (s->req) memset(s->req, 0, sizeof(snk_req_t) * SNK_BOTS);
+        if (s->req) {
+            memset(s->req, 0, sizeof(snk_req_t) * SNK_BOTS);
+            for (int i = 0; i < SNK_BOTS; i++) s->req[i].fd = -1;
+        }
     }
     if (!s->json || !s->body || !s->req) return false;
     for (int i = 0; i < SNK_BOTS; i++) {
         if (!s->req[i].req) s->req[i].req = alloc(SNK_REQ_MAX + 512);
         if (!s->req[i].req) return false;
         s->req[i].reqcap = SNK_REQ_MAX + 512;
-        s->req[i].fd = -1;
+        // Not fd = -1 here: init() calls this before each game, while the
+        // worker's /end request may still own req[i].fd. Clearing it made
+        // snk_http_batch return without closing that socket (Dec 15, build 219).
     }
     return true;
 }
